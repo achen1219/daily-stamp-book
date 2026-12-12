@@ -281,11 +281,17 @@ function itemsOf(pl){
   for(const x of pl.timed){if(x.blk)continue;if(x.subs)out.push(...x.subs);else out.push(x)}
   return out.concat(pl.flex,pl.extra);
 }
-const isDone=(i,day)=>i.kind==='piano'?sum(day.pl)>=i.target:!!(day.done||{})[i.id];
+/* 每日複習 (zhrev) comes from 中文練習: done once that app's history[date].daily reaches 30 questions.
+   She can't stamp it by hand; a parent can stamp it (saved as done.zhrev_p) if the app was offline. */
+const ZH_GOAL=30;
+let ZH={},zhSeen=false,zhUnsub=null;
+const zhCount=d=>Math.max(0,+((ZH[d]||{}).daily)||0);
+const zhAuto=d=>zhCount(d)>=ZH_GOAL;
+const isDone=(i,day,d)=>i.kind==='piano'?sum(day.pl)>=i.target:i.id==='zhrev'?zhAuto(d)||!!(day.done||{}).zhrev_p:!!(day.done||{})[i.id];
 function dayStats(d){
   const pl=planOf(d),day=S.days[d]||{},items=itemsOf(pl),req=items.filter(i=>!i.opt);
-  const doneReq=req.filter(i=>isDone(i,day)).length;
-  const stamps=items.filter(i=>isDone(i,day)).length+WEEKEND.filter(w=>(day.done||{})[w.id]).length;
+  const doneReq=req.filter(i=>isDone(i,day,d)).length;
+  const stamps=items.filter(i=>isDone(i,day,d)).length+WEEKEND.filter(w=>(day.done||{})[w.id]).length;
   let piano=sum(day.pl);
   for(const x of pl.timed)if(x.pm&&(day.done||{})[x.id])piano+=x.pm;
   return{pl,day,items,req:req.length,doneReq,stamps,perfect:req.length>0&&doneReq===req.length,piano,label:pl.label};
@@ -394,11 +400,29 @@ function put(c,id,data){
     .catch(e=>{if(e&&e.code==='not-found')return ref.set({[c]:{[id]:val}},{merge:true});throw e})
     .catch(e=>toast(e&&e.code==='permission-denied'?'存檔失敗：沒有權限':'存檔失敗，請再試一次'));
 }
+function zhLoad(code){try{ZH=JSON.parse(lsGet('stampbook.zh.'+code)||'{}')||{}}catch(e){ZH={}}}
+function zhListen(code){
+  /* 中文練習's own record for this family code: only history[date].daily is read */
+  zhUnsub=fb.db.collection('families').doc(code).onSnapshot(s=>{
+    const h=(s.exists&&s.data().history)||{},T=today(),before=zhCount(T),was=dayStats(T).perfect,next={};
+    for(const [k,v] of Object.entries(h))if(v&&typeof v==='object'&&+v.daily)next[k]={daily:+v.daily};
+    if(JSON.stringify(next)===JSON.stringify(ZH)){zhSeen=true;return}
+    ZH=next;lsSet('stampbook.zh.'+code,JSON.stringify(ZH));
+    const hit=zhSeen&&before<ZH_GOAL&&zhAuto(T)&&!((S.days[T]||{}).done||{}).zhrev_p;
+    zhSeen=true;
+    if(hit)pre('zhrev');
+    ver++;render();
+    if(hit){post(T,was);toast(`中文練習做完 ${ZH_GOAL} 題，每日複習自動蓋章！`)}
+  },()=>{});
+}
 async function connect(code){
   if(unsub){unsub();unsub=null}
+  if(zhUnsub){zhUnsub();zhUnsub=null}
+  zhLoad(code);zhSeen=false;
   fam=code;mode='cloud';served=false;ref=null;have=loadCache();net='連線中…';ver++;render();
   try{await signIn()}catch(e){net='離線中';render();setTimeout(()=>{if(fam===code&&!ref)connect(code)},15000);return}
   if(fam!==code)return;
+  zhListen(code);
   ref=fb.db.collection('families').doc(stampId(code));
   const slow=setTimeout(()=>{if(!served){net='離線中';render()}},10000);
   unsub=ref.onSnapshot({includeMetadataChanges:true},snap=>{
@@ -422,7 +446,7 @@ function boot(){
 }
 function welcome(msg){
   modal(`<form id="jform" style="display:grid;gap:10px"><h3>${fam?'更換家庭代碼':'歡迎來到集章本！'}</h3>
-    <p>${msg||'輸入家庭代碼，iPad、手機和電腦就會看到一樣的紀錄。可以用「中文練習」的同一個代碼。'}</p>
+    <p>${msg||'輸入家庭代碼，iPad、手機和電腦就會看到一樣的紀錄。請用「中文練習」的同一個代碼，每日複習才會跟中文練習連在一起。'}</p>
     <input id="jcode" class="pin" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="6 個字" aria-label="家庭代碼" style="-webkit-text-security:none">
     <p class="err" id="jerr"></p>
     <button class="pri">加入</button>
@@ -489,7 +513,7 @@ function bubbleFor(d,st){
   if(d<T)return st.perfect?'這天全部完成，超級棒！':`這天集了 ${st.stamps} 個章。`;
   if(st.perfect)return'今天全部完成了！你是集章大師！';
   const cur=st.pl.timed.find(x=>x.e&&!x.blk&&nm>=mins(x.s)&&nm<mins(x.e));
-  if(cur){const subs=cur.subs||[cur];if(subs.some(i=>!i.opt&&!isDone(i,st.day)))return`現在是「${cur.name}」時間，加油！`}
+  if(cur){const subs=cur.subs||[cur];if(subs.some(i=>!i.opt&&!isDone(i,st.day,d)))return`現在是「${cur.name}」時間，加油！`}
   if(nm>=22*60)return'很晚了，記得早點睡喔，晚安！';
   if(!st.doneReq)return nm<12*60?'早安！今天也一起來蓋章吧！':'一起來蓋今天的第一個章吧！';
   if(st.doneReq/st.req>=.5)return`已經過一半了！還差 ${st.req-st.doneReq} 個，你好厲害！`;
@@ -508,7 +532,16 @@ function bandToday(){
   <div class="sc"><div class="sch"><b>${d===T?'今天':'這天'}集了<em>${st.stamps}</em>個章</b><span>${st.label}${st.req?`・完成 ${st.doneReq}/${st.req}`:''}</span></div>${st.req?`<div class="slots">${slots}</div>`:''}</div>`;
 }
 function when(ts,d){const w=ymd(new Date(ts));return w===d?clock(ts)+' 蓋章':sd(w)+' '+clock(ts)+' 補蓋'}
+function zhRow(it,d,o){
+  const n=zhCount(d),auto=n>=ZH_GOAL,p=((S.days[d]||{}).done||{}).zhrev_p,on=auto||!!p;
+  const note=auto?`中文練習做了 ${n} 題，自動蓋章`:p?`家長代蓋・${clock(p)}`:mode!=='cloud'?'設定家庭代碼後，會跟中文練習同步':`在中文練習做完 ${ZH_GOAL} 題就會自動蓋章・現在 ${n} 題${isParent()?'・家長可以點這裡代蓋':''}`;
+  return`<button class="row${on?' done':''}${lastStamp==='zhrev'?' pop':''}" data-act="tog" data-id="zhrev">
+    ${o.noic?'':`<span class="ic">${esc(it.ic)}</span>`}
+    <span class="nm"><b>${esc(it.name)}</b><small>${note}</small>${on?'':`<span class="bar"><i style="width:${Math.min(100,n/ZH_GOAL*100)}%"></i></span>`}</span>
+    <span class="seal">${on?sealWord('zhrev'+d):Math.min(n,ZH_GOAL)+'/'+ZH_GOAL}</span></button>`;
+}
 function row(it,ts,d,o={}){
+  if(it.id==='zhrev')return zhRow(it,d,o);
   return`<button class="row${ts?' done':''}${it.opt?' opt':''}${lastStamp===it.id?' pop':''}" data-act="${o.act||'tog'}" data-id="${esc(it.id)}">
     ${o.noic?'':`<span class="ic">${esc(it.ic)}</span>`}
     <span class="nm"><b>${esc(it.name)}</b>${it.opt?'<small>加碼任務・做了多一個章</small>':''}${ts?`<small>${o.note||when(ts,d)}</small>`:''}</span>
@@ -538,7 +571,7 @@ function viewToday(){
     if(x.blk)body=`<div class="row blkrow"><span class="ic">${x.ic}</span><span class="nm"><b>${x.name}</b></span></div>`;
     else if(x.subs){
       const rq=x.subs.filter(i=>!i.opt);
-      body=`<div class="grp"><div class="gh"><span class="ic">${x.ic}</span><b>${x.name}</b><span>${rq.filter(i=>done[i.id]).length}/${rq.length}</span></div>${x.subs.map(i=>row(i,done[i.id],d,{noic:1})).join('')}</div>`;
+      body=`<div class="grp"><div class="gh"><span class="ic">${x.ic}</span><b>${x.name}</b><span>${rq.filter(i=>isDone(i,day,d)).length}/${rq.length}</span></div>${x.subs.map(i=>row(i,done[i.id],d,{noic:1})).join('')}</div>`;
     }else body=row(x,done[x.id],d);
     h+=`<div class="blk${cur?' now':''}"${cur?' id="nowBlk"':''}><div class="tm">${hm12(x.s)}<span>${x.e?hm12(x.e):x.at}</span></div><div class="bd">${cur?'<span class="tag">現在</span>':''}${body}</div></div>`;
   }
@@ -579,7 +612,7 @@ function viewWeek(){
   let h='<h2>每一天<small>點一下看那天的細節</small></h2>';
   for(const d of ds){
     const st=dayStats(d),fut=d>T,pc=(S.plans[d]||{}).checks||{};
-    const miss=fut?[]:st.items.filter(i=>!i.opt&&!isDone(i,st.day)).map(i=>i.name);
+    const miss=fut?[]:st.items.filter(i=>!i.opt&&!isDone(i,st.day,d)).map(i=>i.name);
     let chips='';
     if(!fut&&st.req)chips+=miss.length?`<span class="chips"><span class="lbl">還沒做：</span>${miss.slice(0,8).map(n=>`<span class="no">${esc(n)}</span>`).join('')}${miss.length>8?`<span>還有 ${miss.length-8} 個</span>`:''}</span>`:'<span class="chips"><span class="ok">全部完成</span></span>';
     if(st.pl.checks.length)chips+=`<span class="chips">${st.pl.checks.map(c=>`<span class="${pc[c.id]?'ok':'no'}">${pc[c.id]?'已':'未'}${c.name}</span>`).join('')}</span>`;
@@ -618,7 +651,7 @@ function bandParent(){
 }
 function viewParent(){
   let h='';
-  if(mode!=='cloud')h+=`<div class="empty"><b>${mode==='local'?'只存在這台裝置':'還沒設定家庭代碼'}</b><p>輸入家庭代碼（可以用「中文練習」的同一個），iPad、手機和電腦就會看到一樣的紀錄。</p><button class="pri" data-act="sync">輸入家庭代碼</button></div>`;
+  if(mode!=='cloud')h+=`<div class="empty"><b>${mode==='local'?'只存在這台裝置':'還沒設定家庭代碼'}</b><p>輸入家庭代碼（請用「中文練習」的同一個），iPad、手機和電腦就會看到一樣的紀錄，每日複習也會跟中文練習連在一起。</p><button class="pri" data-act="sync">輸入家庭代碼</button></div>`;
   if(!isParent()){
     h+=`<div class="empty"><b>家長專區</b><p>設定獎勵、確認兌換、確認家長檢查，還有調整某一天的安排（放假日、休息日、加任務）。</p><button class="pri" data-act="unlock">${settings().pin?'輸入家長密碼':'設定家長密碼'}</button></div>`;
     $('#view').innerHTML=h;return;
@@ -668,6 +701,11 @@ function editDay(d,fn){if(!canWrite('days'))return false;const day=clone(S.days[
 function toggle(id){
   const d=viewD();
   if(d>today()&&!isParent())return toast('這天還沒到喔！');
+  if(id==='zhrev'){
+    if(zhAuto(d))return toast(`中文練習已經做了 ${zhCount(d)} 題，自動蓋好章了！`);
+    if(!isParent())return toast(`要先在中文練習做完 ${ZH_GOAL} 題喔（現在 ${zhCount(d)} 題）`);
+    id='zhrev_p';   /* parent stamps it for her, e.g. when 中文練習 was offline */
+  }
   const was=dayStats(d).perfect,on=!((S.days[d]||{}).done||{})[id];
   if(on)pre(id);
   if(editDay(d,day=>{if(on)day.done[id]=Date.now();else delete day.done[id]})&&on)post(d,was);
